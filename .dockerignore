@@ -21,3 +21,5 @@ uploads/*
 !uploads/post-it-sticky-notes-76x76mm.jpg
 !uploads/stabilo-mechanical-pencil-0-5mm.jpg
 static/private/*
+# Env files stay on the server (docker compose env_file), never in the image
+.env*

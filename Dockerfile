@@ -2,8 +2,9 @@ FROM node:24-alpine
 
 WORKDIR /app
 
-# Build arg
-ARG ENV_FILE=.env.stationary
+# No env file goes into the image: settings and secrets come from the server
+# when the container starts (docker compose `env_file:`), so one image serves
+# any store and a pushed image holds no secrets. See .dockerignore.
 
 # MongoDB Database Tools (mongodump / mongorestore) for Config > Data backup,
 # restore and reset, from the image's own Alpine (100.14, current MongoDB)
@@ -18,9 +19,6 @@ COPY .npmrc .
 RUN npm ci --omit=dev
 
 COPY . .
-
-# Copy selected env file as .env
-COPY ${ENV_FILE} .env
 
 # Backups (Config > Data) are written here; mount a volume on it to keep them
 VOLUME /app/backups

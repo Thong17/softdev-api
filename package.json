@@ -9,8 +9,8 @@
   "scripts": {
     "start": "node app.js",
     "dev": "nodemon -r dotenv/config app.js dotenv_config_path=.env.development",
-    "dockerBuild": "docker build --platform linux/amd64 -t thonggee/softdev-api:stationary .",
-    "dockerPush": "docker push thonggee/softdev-api:stationary"
+    "dockerBuild": "docker build --platform linux/amd64 -t thonggee/softdev-api:ramorn-stationery .",
+    "dockerPush": "docker push thonggee/softdev-api:ramorn-stationery"
   },
   "repository": {
     "type": "git",
