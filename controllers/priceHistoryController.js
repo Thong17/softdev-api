@@ -7,9 +7,34 @@ const mongoose = require('mongoose')
 const Payment = require('../models/Payment')
 const response = require('../helpers/response')
 const { failureMsg } = require('../constants/responseMsg')
+const { calculatePromotion } = require('../helpers/utils')
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const isId = (value) => value && mongoose.Types.ObjectId.isValid(value)
+
+// A discount on the whole sale lowers every item by the same proportion:
+// the sale's subtotal after its discounts, over the subtotal. `netTotal` is
+// this item's share, in the item's currency. Vouchers and services (tax) are
+// left out: they aren't a price given to the customer.
+const withInvoiceDiscount = (row) => {
+    const { invoiceDiscounts, subtotal, rate, ...item } = row
+    const discounts = (invoiceDiscounts || []).filter((discount) => Number(discount?.value) > 0)
+    const before = Number(subtotal?.BOTH) || 0
+    if (!discounts.length || before <= 0) return { ...item, invoiceDiscounts: [], netTotal: item.total }
+
+    let after = { total: before, currency: 'USD' }
+    discounts.forEach((discount) => {
+        if (after.currency === 'KHR') after = { total: after.total / (rate?.sellRate || 4000), currency: 'USD' }
+        after = calculatePromotion({ ...after }, discount, rate || {})
+    })
+    const afterUSD = after.currency === 'KHR' ? after.total / (rate?.sellRate || 4000) : after.total
+    const ratio = Math.min(Math.max(afterUSD / before, 0), 1)
+    return {
+        ...item,
+        invoiceDiscounts: discounts.map(({ type, value, isFixed }) => ({ type, value, isFixed })),
+        netTotal: { value: (item.total?.value || 0) * ratio, currency: item.total?.currency },
+    }
+}
 
 exports.list = async (req, res) => {
     const { customer, product } = req.query
@@ -35,7 +60,7 @@ exports.list = async (req, res) => {
                     ...(customer ? { customer: new mongoose.Types.ObjectId(customer) } : { customer: { $ne: null } }),
                 },
             },
-            { $project: { invoice: 1, createdAt: 1, customer: 1, transactions: 1, rate: 1 } },
+            { $project: { invoice: 1, createdAt: 1, customer: 1, transactions: 1, rate: 1, discounts: 1, subtotal: 1 } },
             { $unwind: '$transactions' },
             { $lookup: { from: 'transactions', localField: 'transactions', foreignField: '_id', as: 'item' } },
             { $unwind: '$item' },
@@ -61,6 +86,9 @@ exports.list = async (req, res) => {
                     currency: '$item.currency',
                     discount: '$item.discount',
                     total: '$item.total',
+                    invoiceDiscounts: '$discounts',
+                    subtotal: '$subtotal',
+                    rate: '$rate',
                 },
             },
         ]
@@ -89,7 +117,8 @@ exports.list = async (req, res) => {
         })
 
         const [result] = await Payment.aggregate(pipeline)
-        return response.success(200, { data: result?.data || [], length: result?.count?.[0]?.total || 0 }, res)
+        const data = (result?.data || []).map(withInvoiceDiscount)
+        return response.success(200, { data, length: result?.count?.[0]?.total || 0 }, res)
     } catch (err) {
         return response.failure(422, { msg: failureMsg.trouble }, res, err)
     }
