@@ -1,5 +1,5 @@
 const router = require('express').Router()
-const { index, detail, create, update, _delete, _export, convert } = require('../../controllers/quotationController')
+const { index, detail, create, update, _delete, _export, convert, defaultExpiry } = require('../../controllers/quotationController')
 const security = require('../../middleware/security')
 const { privilege } = require('../../constants/roleMap')
 
@@ -9,6 +9,11 @@ router.get('/', security.role(privilege.quotation.list), (req, res) => {
 
 router.get('/detail/:id', security.role(privilege.quotation.detail), (req, res) => {
     detail(req, res)
+})
+
+// The date a new quotation's "Valid until" starts with (QUOTATION_VALID_DAYS)
+router.get('/default-expiry', security.role(privilege.quotation.create), (req, res) => {
+    defaultExpiry(req, res)
 })
 
 router.post('/create', security.role(privilege.quotation.create), security.audit(), (req, res) => {

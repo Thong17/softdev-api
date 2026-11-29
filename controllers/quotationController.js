@@ -13,7 +13,8 @@ const { worksheetOption } = require('../configs/excel')
 const moment = require('moment')
 
 const populateQuotation = (query) => query
-    .populate('customer', 'displayName fullName contact address')
+    // Same customer details as the sale invoice shows
+    .populate('customer', 'displayName fullName contact address companyName contactPerson taxId')
     .populate('createdBy', 'username')
     .populate('payment', 'invoice')
 
@@ -47,12 +48,33 @@ const mapQuotationBody = (req, body) => {
         total,
         subtotal,
         rate,
+        // Optional: left out when blank (see expiryUpdate for clearing it)
         ...(body.expireAt && { expireAt: body.expireAt }),
     }
 }
 
-// How long a new quotation's prices are honoured unless a date is given
-const defaultExpireAt = () => moment().add(parseInt(process.env.QUOTATION_VALID_DAYS) || 7, 'days').endOf('day').toDate()
+// Default "Valid until" of a new quotation: QUOTATION_VALID_DAYS days from
+// today (7 when unset); 0 means no expiry by default (null)
+const defaultValidDays = () => {
+    const days = parseInt(process.env.QUOTATION_VALID_DAYS)
+    return Number.isNaN(days) ? 7 : Math.max(0, days)
+}
+const defaultExpireAt = () => {
+    const days = defaultValidDays()
+    return days > 0 ? moment().add(days, 'days').endOf('day').toDate() : null
+}
+
+// GET /sale/quotation/default-expiry: what a new quotation's date starts as
+exports.defaultExpiry = (req, res) => {
+    return response.success(200, { data: { days: defaultValidDays(), expireAt: defaultExpireAt() } }, res)
+}
+
+// "Valid until" is optional. Sent blank (null / ''), any saved date is
+// removed rather than stored empty; not sent at all, it's left as it is
+// (on create: the default above).
+const expiryUpdate = (body) => (
+    'expireAt' in body && !body.expireAt ? { $unset: { expireAt: 1 } } : {}
+)
 
 const isExpired = (quotation) => !!quotation.expireAt && new Date(quotation.expireAt) < new Date()
 
@@ -102,7 +124,9 @@ exports.create = async (req, res) => {
 
     try {
         const invoice = await generateInvoice(Quotation, new Date(), process.env.QUOTATION_PREFIX || 'QUO')
-        const created = await Quotation.create({ expireAt: defaultExpireAt(), ...mapQuotationBody(req, body), invoice, createdBy: req.user.id })
+        // Date not sent: the default; sent blank: no expiry
+        const fallback = !('expireAt' in body) && defaultExpireAt()
+        const created = await Quotation.create({ ...(fallback && { expireAt: fallback }), ...mapQuotationBody(req, body), invoice, createdBy: req.user.id })
         const quotation = await populateQuotation(Quotation.findById(created._id))
         return response.success(200, { msg: 'Quotation has created successfully', data: quotation }, res)
     } catch (err) {
@@ -123,7 +147,7 @@ exports.update = async (req, res) => {
         // The status filter guards against a conversion finishing in between
         const updated = await Quotation.findOneAndUpdate(
             { _id: req.params.id, isDeleted: false, status: { $ne: 'CONVERTED' } },
-            { ...mapQuotationBody(req, body), updatedBy: req.user.id }
+            { ...mapQuotationBody(req, body), updatedBy: req.user.id, ...expiryUpdate(body) }
         )
         if (!updated) return response.failure(422, LOCKED_MSG, res)
         const quotation = await populateQuotation(Quotation.findById(req.params.id))
