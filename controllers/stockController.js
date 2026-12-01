@@ -15,6 +15,10 @@ const Category = require('../models/Category')
 const Brand = require('../models/Brand')
 const mongoose = require('mongoose')
 const ProductPriceHistory = require('../models/ProductPriceHistory')
+const { Workbook } = require('exceljs')
+const { worksheetOption } = require('../configs/excel')
+const moment = require('moment')
+const { canViewCost } = require('../helpers/stockCost')
 
 exports.stock = async (req, res) => {
     const product = req.query.productId
@@ -373,6 +377,201 @@ exports.listPriceHistory = async (req, res) => {
             .sort({ createdAt: -1 })
             .populate('createdBy', 'username')
         return response.success(200, { data: history }, res)
+    } catch (err) {
+        return response.failure(422, { msg: failureMsg.trouble }, res, err)
+    }
+}
+
+// Excel of the stock on hand: one row per batch still holding stock, products by
+// name and each product's batches oldest first (the order sales take them in,
+// see stockCost in productController), then a total row per product. Cost
+// columns are left out for roles without product.viewCost.
+exports._export = async (req, res) => {
+    try {
+        const languages = Array.isArray(req.body?.languages) && req.body.languages.length ? req.body.languages : ['English']
+        const withCost = canViewCost(req.user)
+
+        const products = await Product.find({ isDeleted: { $ne: true }, isStock: true })
+            .select('name code price currency brand category')
+            .populate({ path: 'brand', model: Brand, select: 'name' })
+            .populate({ path: 'category', model: Category, select: 'name' })
+            .lean()
+        const stocks = await ProductStock.find({
+            product: { $in: products.map((product) => product._id) },
+            isDeleted: { $ne: true },
+            quantity: { $gt: 0 },
+        })
+            .sort({ _id: 1 })
+            .select('product cost currency quantity totalQuantity code expireAt color options createdAt')
+            .populate({ path: 'color', model: ProductColor, select: 'name' })
+            .populate({ path: 'options', model: ProductOption, select: 'name' })
+            .lean()
+
+        const byProduct = new Map()
+        stocks.forEach((stock) => {
+            const key = String(stock.product)
+            if (!byProduct.has(key)) byProduct.set(key, [])
+            byProduct.get(key).push(stock)
+        })
+
+        const english = (value) => value?.English || Object.values(value || {}).find(Boolean) || ''
+        const byText = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })
+        const listed = products
+            .filter((product) => byProduct.has(String(product._id)))
+            .sort((a, b) => byText(english(a.name), english(b.name)))
+
+        const workbook = new Workbook()
+        const worksheet = workbook.addWorksheet('STOCK', {
+            ...worksheetOption,
+            // Batch rows are grouped under their product (collapsible in Excel)
+            properties: { outlineProperties: { summaryBelow: false } },
+        })
+
+        // Product rows and the batch rows below them share the columns: each
+        // column has a product field name (blue header) and a batch field name
+        // (green header). The quantities and value line up in the last columns.
+        const NUMBER = '#,##0.##'
+        const MONEY = '#,##0.00##'
+        const productFields = [
+            ...languages.map((lang) => ({ key: `name${lang}`, header: `NAME_${lang}`.toUpperCase(), width: 30 })),
+            { key: 'code', header: 'PRODUCT_CODE', width: 16 },
+            { key: 'brand', header: 'BRAND', width: 16 },
+            { key: 'category', header: 'CATEGORY', width: 16 },
+            { key: 'price', header: 'PRICE', width: 12, numFmt: MONEY },
+            { key: 'priceCurrency', header: 'PRICE_CURRENCY', width: 15 },
+        ]
+        const batchFields = [
+            { key: 'batchCode', header: 'BATCH_CODE', width: 16 },
+            { key: 'variant', header: 'COLOR / OPTION', width: 18 },
+            { key: 'addedAt', header: 'ADDED_AT', width: 12 },
+            { key: 'expireAt', header: 'EXPIRE_AT', width: 12 },
+            { key: 'nextOut', header: 'NEXT_OUT', width: 11, center: true },
+            ...(withCost ? [
+                { key: 'cost', header: 'COST', width: 12, numFmt: MONEY },
+                { key: 'currency', header: 'COST_CURRENCY', width: 15 },
+            ] : []),
+        ]
+        const sharedFields = [
+            { key: 'totalQuantity', header: 'QTY_ADDED', width: 11, numFmt: NUMBER },
+            { key: 'quantity', header: 'QTY_LEFT', width: 11, numFmt: NUMBER },
+            ...(withCost ? [{ key: 'value', header: 'STOCK_VALUE', width: 18, numFmt: MONEY }] : []),
+        ]
+        const middle = Math.max(productFields.length, batchFields.length)
+        const columnCount = 1 + middle + sharedFields.length
+        // Column number of each field, for the product layout and the batch layout
+        const place = (fields) => {
+            const at = { no: 1 }
+            fields.forEach((field, i) => { at[field.key] = 2 + i })
+            sharedFields.forEach((field, i) => { at[field.key] = 2 + middle + i })
+            return at
+        }
+        const productAt = place(productFields)
+        const batchAt = place(batchFields)
+        const fieldOf = Object.fromEntries([...productFields, ...batchFields, ...sharedFields].map((field) => [field.key, field]))
+        worksheet.columns = Array.from({ length: columnCount }, (_, i) => {
+            const column = i + 1
+            const widths = [...productFields, ...batchFields, ...sharedFields]
+                .filter((field) => productAt[field.key] === column || batchAt[field.key] === column)
+                .map((field) => field.width)
+            return { width: column === 1 ? 6 : Math.max(10, ...widths) }
+        })
+
+        const colors = {
+            productHead: '1F4E79', product: 'DDEBF7',
+            batchHead: '548235', batch: 'EEF6E8',
+            border: 'BFBFBF',
+        }
+        const fill = (argb) => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } })
+        const line = { style: 'thin', color: { argb: colors.border } }
+        // Writes values at their columns and colours the whole row
+        const addRow = (at, values, { background, font = {}, height }) => {
+            const row = worksheet.addRow([])
+            for (let column = 1; column <= columnCount; column++) {
+                const cell = row.getCell(column)
+                cell.fill = fill(background)
+                cell.border = { top: line, left: line, bottom: line, right: line }
+                cell.font = { size: 11, ...font }
+                cell.alignment = { vertical: 'middle', horizontal: column === 1 ? 'center' : undefined }
+            }
+            Object.entries(values).forEach(([key, value]) => {
+                if (!at[key] || value === undefined || value === null || value === '') return
+                const cell = row.getCell(at[key])
+                cell.value = value
+                const field = fieldOf[key]
+                if (field?.numFmt && typeof value === 'number') cell.numFmt = field.numFmt
+                if (field?.center) cell.alignment = { vertical: 'middle', horizontal: 'center' }
+            })
+            if (height) row.height = height
+            return row
+        }
+
+        const headerFont = { bold: true, color: { argb: 'FFFFFF' } }
+        const names = (fields) => Object.fromEntries(fields.map((field) => [field.key, field.header]))
+        addRow(productAt, { no: 'NO', ...names(productFields), ...names(sharedFields) }, { background: colors.productHead, font: headerFont, height: 22 })
+        worksheet.views = [{ state: 'frozen', ySplit: 1 }]
+        // Each product's batches get their own header row (green), right below the product
+        const batchHeader = { ...names(batchFields), ...names(sharedFields) }
+
+        const day = (date) => (date ? moment(date).format('YYYY-MM-DD') : '')
+        const round = (value) => Math.round(value * 10000) / 10000
+        listed.forEach((product, index) => {
+            const batches = byProduct.get(String(product._id))
+
+            // Totals for the product row; the value is per cost currency when batches differ
+            const valueByCurrency = {}
+            let quantity = 0
+            let totalQuantity = 0
+            batches.forEach((stock) => {
+                const currency = stock.currency || 'USD'
+                valueByCurrency[currency] = round((valueByCurrency[currency] || 0) + (stock.cost || 0) * stock.quantity)
+                quantity += stock.quantity
+                totalQuantity += stock.totalQuantity || 0
+            })
+            const currencies = Object.keys(valueByCurrency)
+            const value = currencies.length === 1
+                ? valueByCurrency[currencies[0]]
+                : currencies.map((currency) => `${valueByCurrency[currency]} ${currency}`).join(' + ')
+
+            const productNames = {}
+            languages.forEach((lang) => { productNames[`name${lang}`] = product.name?.[lang] || '' })
+            addRow(productAt, {
+                no: index + 1,
+                ...productNames,
+                code: product.code,
+                brand: english(product.brand?.name),
+                category: english(product.category?.name),
+                price: product.price ?? 0,
+                priceCurrency: product.currency || 'USD',
+                totalQuantity,
+                quantity,
+                ...(withCost ? { value: currencies.length === 1 ? `${value} ${currencies[0]}` : value } : {}),
+            }, { background: colors.product, font: { bold: true }, height: 20 })
+            addRow(batchAt, batchHeader, { background: colors.batchHead, font: { bold: true, size: 10, color: { argb: 'FFFFFF' } } }).outlineLevel = 1
+
+            // The first batch of each colour/option variant is the next one sold
+            const seenVariants = new Set()
+            batches.forEach((stock) => {
+                const variantKey = `${stock.color?._id || ''}|${(stock.options || []).map((option) => option._id).sort().join(',')}`
+                const nextOut = !seenVariants.has(variantKey)
+                seenVariants.add(variantKey)
+                const row = addRow(batchAt, {
+                    batchCode: stock.code,
+                    variant: [english(stock.color?.name), ...(stock.options || []).map((option) => english(option.name))].filter(Boolean).join(', '),
+                    addedAt: day(stock.createdAt),
+                    expireAt: day(stock.expireAt),
+                    nextOut: nextOut ? 'YES' : '',
+                    totalQuantity: stock.totalQuantity,
+                    quantity: stock.quantity,
+                    ...(withCost ? { cost: stock.cost ?? 0, currency: stock.currency || 'USD', value: round((stock.cost || 0) * stock.quantity) } : {}),
+                }, { background: colors.batch, font: { color: { argb: '404040' } } })
+                row.outlineLevel = 1
+                if (nextOut) row.getCell(batchAt.nextOut).font = { bold: true, color: { argb: colors.batchHead } }
+            })
+        })
+
+        const now = moment().format('YYYY-MM-DD HH:mm:ss')
+        const file = await workbook.xlsx.writeBuffer()
+        return response.success(200, { file, name: `STOCK_${now}.xlsx` }, res)
     } catch (err) {
         return response.failure(422, { msg: failureMsg.trouble }, res, err)
     }

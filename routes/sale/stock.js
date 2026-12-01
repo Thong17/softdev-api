@@ -1,5 +1,5 @@
 const router = require('express').Router()
-const { stock, detail, product, createStock, updateStock, disableStock, batch, convert, listConversion, listPriceHistory } = require('../../controllers/stockController')
+const { stock, detail, product, createStock, updateStock, disableStock, batch, convert, listConversion, listPriceHistory, _export } = require('../../controllers/stockController')
 const security = require('../../middleware/security')
 const { privilege } = require('../../constants/roleMap')
 
@@ -13,6 +13,11 @@ router.get('/product/:id', security.role(privilege.product.detail), (req, res) =
 
 router.get('/detail/:id', security.role(privilege.product.detail), (req, res) => {
     detail(req, res)
+})
+
+// Excel of the stock on hand, one row per batch; costs only with product.viewCost
+router.post('/excel/export', security.role(privilege.product.list), (req, res) => {
+    _export(req, res)
 })
 
 router.post('/create', security.role(privilege.product.create), security.audit(), (req, res) => {
