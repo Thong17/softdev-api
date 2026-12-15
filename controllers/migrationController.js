@@ -1,6 +1,7 @@
 // Admin › Migration: import products from Excel by name (brand and category
 // matched, or created, by English name), attach images in bulk by file name,
-// and add stock batches from Excel (product matched by barcode or name).
+// add stock batches from Excel (product matched by barcode or name), and
+// import customers from Excel (one per phone number).
 const path = require('path')
 const crypto = require('crypto')
 const xlsx = require('xlsx')
@@ -11,6 +12,8 @@ const Category = require('../models/Category')
 const Image = require('../models/Image')
 const Icon = require('../models/Icon')
 const ProductStock = require('../models/ProductStock')
+const Customer = require('../models/Customer')
+const { evaluateCustomers } = require('../helpers/customerTier')
 const response = require('../helpers/response')
 const { failureMsg } = require('../constants/responseMsg')
 const { Workbook, addSheet, sendWorkbook } = require('../helpers/excel')
@@ -978,6 +981,195 @@ exports.onlinePhoto = async (req, res) => {
     }
 }
 
+// ---- Customers ----
+// Each row creates one customer, as the customer form does. PHONE is the
+// customer's display name and must be new (deleted customers count too: the
+// database keeps phone numbers unique across all of them).
+
+const CUSTOMER_COLUMNS = [
+    { header: 'PHONE', key: 'phone', width: 16, numFmt: '@', aliases: ['PHONE_NUMBER', 'DISPLAY_NAME'] },
+    { header: 'FULL_NAME', key: 'fullName', width: 24, aliases: ['NAME'] },
+    { header: 'TYPE', key: 'type', width: 13 },
+    { header: 'COMPANY_NAME', key: 'companyName', width: 24 },
+    { header: 'CONTACT_PERSON', key: 'contactPerson', width: 20 },
+    { header: 'TAX_ID', key: 'taxId', width: 16, numFmt: '@' },
+    { header: 'SECOND_PHONE', key: 'contact', width: 16, numFmt: '@', aliases: ['CONTACT'] },
+    { header: 'EMAIL', key: 'email', width: 24 },
+    { header: 'TELEGRAM', key: 'telegram', width: 16 },
+    { header: 'BIRTHDAY', key: 'dateOfBirth', width: 13, numFmt: 'yyyy-mm-dd', aliases: ['DATE_OF_BIRTH'] },
+    { header: 'ADDRESS', key: 'address', width: 32 },
+    { header: 'DISCOUNT', key: 'discount', width: 10 },
+    { header: 'GROUP', key: 'group', width: 14 },
+    { header: 'SOURCE', key: 'source', width: 14 },
+    { header: 'NOTE', key: 'note', width: 32 },
+]
+const CUSTOMER_TYPES = ['INDIVIDUAL', 'BUSINESS']
+const phoneKey = (value) => text(value).replace(/\s/g, '')
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+const validateCustomerRows = async (rows) => {
+    const existing = await Customer.find({}).select('displayName isDeleted').lean()
+    const phones = new Map(existing.map((customer) => [phoneKey(customer.displayName), customer]))
+    const seen = new Map()
+
+    return rows.map((raw, index) => {
+        const errors = []
+        const warnings = []
+        const row = Number(raw.row) || index + 2
+        const phone = text(raw.phone)
+        const key = phoneKey(phone)
+
+        if (!key) errors.push('Phone is missing')
+        else if (phones.has(key)) errors.push(phones.get(key).isDeleted ? 'A deleted customer has this phone' : 'A customer with this phone already exists')
+        else if (seen.has(key)) errors.push(`Same phone as row ${seen.get(key)}`)
+        if (key && !seen.has(key)) seen.set(key, row)
+        // A number cell drops the leading 0 (012… becomes 12…)
+        if (typeof raw.phone === 'number' && !phone.startsWith('0')) warnings.push('Phone was a number in Excel: check its leading 0')
+
+        const type = text(raw.type).toUpperCase() || 'INDIVIDUAL'
+        if (!CUSTOMER_TYPES.includes(type)) errors.push(`TYPE "${text(raw.type)}" must be INDIVIDUAL or BUSINESS`)
+
+        const email = text(raw.email)
+        if (email && !EMAIL_PATTERN.test(email)) errors.push(`Email "${email}" is not valid`)
+
+        const dateOfBirth = dateCell(raw.dateOfBirth)
+        if (dateOfBirth === undefined) errors.push(`Birthday "${text(raw.dateOfBirth)}" must be a date (YYYY-MM-DD)`)
+
+        const discountValue = numberCell(raw.discount)
+        if (discountValue !== '' && !(discountValue >= 0 && discountValue <= 100)) errors.push(`Discount "${text(raw.discount)}" must be a number from 0 to 100`)
+
+        return {
+            row,
+            phone,
+            fullName: text(raw.fullName),
+            type: CUSTOMER_TYPES.includes(type) ? type : text(raw.type),
+            companyName: text(raw.companyName),
+            contactPerson: text(raw.contactPerson),
+            taxId: text(raw.taxId),
+            contact: text(raw.contact),
+            email,
+            telegram: text(raw.telegram),
+            dateOfBirth: dateOfBirth === undefined ? text(raw.dateOfBirth) : dateOfBirth,
+            address: text(raw.address),
+            discount: Number.isNaN(discountValue) ? text(raw.discount) : discountValue,
+            group: text(raw.group),
+            source: text(raw.source),
+            note: text(raw.note),
+            errors,
+            warnings,
+        }
+    })
+}
+
+const summariseCustomers = (rows) => ({
+    rows: rows.length,
+    errors: rows.filter((row) => row.errors.length).length,
+    warnings: rows.filter((row) => row.warnings.length).length,
+})
+
+exports.customerTemplate = async (req, res) => {
+    try {
+        const workbook = new Workbook()
+        addSheet(workbook, 'CUSTOMERS', CUSTOMER_COLUMNS.map(({ header, key, width, numFmt }) => ({ header, key, width, numFmt })), [{
+            phone: '012345678',
+            fullName: 'Sok Dara',
+            type: 'BUSINESS',
+            companyName: 'Dara Book Shop',
+            contactPerson: 'Sok Dara',
+            taxId: 'K001-123456789',
+            contact: '098765432',
+            email: 'dara@example.com',
+            telegram: '@sokdara',
+            dateOfBirth: '1990-05-20',
+            address: 'Phnom Penh',
+            discount: 5,
+            group: 'Wholesale',
+            source: 'Walk-in',
+            note: 'Example row: replace or delete it',
+        }])
+        return sendWorkbook(res, workbook, 'CUSTOMER_IMPORT_TEMPLATE.xlsx')
+    } catch (err) {
+        return response.failure(422, { msg: failureMsg.trouble }, res, err)
+    }
+}
+
+exports.previewCustomers = async (req, res) => {
+    try {
+        const { rows, error } = readExcelRows(req.file, CUSTOMER_COLUMNS, [['PHONE', 'PHONE_NUMBER', 'DISPLAY_NAME']])
+        if (error) return response.failure(422, { msg: error }, res)
+
+        const checked = await validateCustomerRows(rows)
+        return response.success(200, { data: checked, summary: summariseCustomers(checked) }, res)
+    } catch (err) {
+        return response.failure(422, { msg: failureMsg.trouble }, res, err)
+    }
+}
+
+let importingCustomers = false
+
+// Creates the previewed rows. Refused while any row has an error.
+exports.importCustomers = async (req, res) => {
+    const rows = Array.isArray(req.body?.rows) ? req.body.rows : []
+    if (!rows.length) return response.failure(422, { msg: 'Nothing to import' }, res)
+    if (rows.length > 5000) return response.failure(422, { msg: 'Import at most 5000 rows at a time' }, res)
+    if (importingCustomers) return response.failure(422, { msg: 'Another import is running; try again when it finishes' }, res)
+    importingCustomers = true
+    try {
+        return await runCustomerImport(req, res, rows)
+    } finally {
+        importingCustomers = false
+    }
+}
+
+const runCustomerImport = async (req, res, rows) => {
+    try {
+        const checked = await validateCustomerRows(rows)
+        const failing = checked.filter((row) => row.errors.length)
+        if (failing.length) {
+            return response.failure(422, { msg: `${failing.length} row(s) have errors; remove them and try again`, data: checked, summary: summariseCustomers(checked) }, res)
+        }
+
+        const createdIds = []
+        for (const row of checked) {
+            try {
+                const customer = await Customer.create({
+                    displayName: row.phone,
+                    fullName: row.fullName,
+                    type: row.type,
+                    companyName: row.companyName,
+                    contactPerson: row.contactPerson,
+                    taxId: row.taxId,
+                    contact: row.contact,
+                    email: row.email,
+                    telegram: row.telegram,
+                    dateOfBirth: row.dateOfBirth,
+                    address: row.address,
+                    discount: row.discount === '' ? 0 : row.discount,
+                    group: row.group,
+                    source: row.source,
+                    note: row.note,
+                    createdBy: req.user?.id,
+                })
+                createdIds.push(customer._id)
+            } catch (err) {
+                console.error(err)
+                if (createdIds.length) await evaluateCustomers({ customerIds: createdIds, mode: 'INITIAL', userId: req.user?.id }).catch(console.error)
+                const created = createdIds.length
+                return response.failure(500, {
+                    msg: `Stopped at row ${row.row} ("${row.phone}") after creating ${plural(created, 'customer', 'customers')}. Choose the file again: the created ones will show as already existing; remove them and import the rest.`,
+                    created,
+                }, res)
+            }
+        }
+        // New customers start in the lowest tier, as from the customer form
+        await evaluateCustomers({ customerIds: createdIds, mode: 'INITIAL', userId: req.user?.id })
+        return response.success(200, { msg: `Imported ${plural(createdIds.length, 'customer', 'customers')}`, created: createdIds.length }, res)
+    } catch (err) {
+        return response.failure(422, { msg: failureMsg.trouble }, res, err)
+    }
+}
+
 // For tests
+exports._validateCustomerRows = validateCustomerRows
 exports._nameKey = nameKey
 exports._validateRows = validateRows

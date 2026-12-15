@@ -3,11 +3,13 @@ const multer = require('multer')
 const security = require('../../middleware/security')
 const { privilege } = require('../../constants/roleMap')
 const response = require('../../helpers/response')
-const { productTemplate, previewProducts, importProducts, stockTemplate, stockTemplateOptions, stockTemplateProducts, previewStock, importStock, previewImages, uploadImages, onlineStatus, onlineProducts, onlineSearch, onlineSave, onlinePhoto } = require('../../controllers/migrationController')
+const { productTemplate, previewProducts, importProducts, stockTemplate, stockTemplateOptions, stockTemplateProducts, previewStock, importStock, customerTemplate, previewCustomers, importCustomers, previewImages, uploadImages, onlineStatus, onlineProducts, onlineSearch, onlineSave, onlinePhoto } = require('../../controllers/migrationController')
 
 const canMigrate = security.role(privilege.admin.migration)
 // Adding stock also needs the right to add stock elsewhere (/sale/stock/create)
 const canAddStock = security.role(privilege.product.create)
+// Creating customers also needs the right to create them on the customer page
+const canAddCustomer = security.role(privilege.customer.create)
 
 // Kept in memory: the Excel is only read; images are only stored once matched
 const excelUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } }).single('excel')
@@ -42,6 +44,9 @@ router.post('/stock/template/products', canMigrate, stockTemplateProducts)
 router.post('/stock/template', canMigrate, stockTemplate)
 router.post('/stock/preview', canMigrate, withUpload(excelUpload, previewStock))
 router.post('/stock/import', canMigrate, canAddStock, security.audit(), importStock)
+router.get('/customer/template', canMigrate, customerTemplate)
+router.post('/customer/preview', canMigrate, withUpload(excelUpload, previewCustomers))
+router.post('/customer/import', canMigrate, canAddCustomer, security.audit(), importCustomers)
 router.post('/image/preview', canMigrate, previewImages)
 router.post('/image/upload', canMigrate, security.audit(), withUpload(imageUpload, uploadImages))
 
