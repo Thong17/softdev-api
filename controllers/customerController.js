@@ -1,6 +1,7 @@
 const mongoose = require('mongoose')
 const Customer = require('../models/Customer')
 const Image = require('../models/Image')
+const CustomerTier = require('../models/CustomerTier')
 const response = require('../helpers/response')
 const { failureMsg } = require('../constants/responseMsg')
 const { extractJoiErrors, readExcel } = require('../helpers/utils')
@@ -183,6 +184,136 @@ exports.batch = async (req, res) => {
         .catch(err => {
             return response.failure(422, { msg: err.message }, res)
         })
+}
+
+// Fields the bulk edit dialog may change (no picture or map location)
+const BULK_FIELDS = ['displayName', 'fullName', 'type', 'companyName', 'contactPerson', 'taxId', 'contact', 'email', 'telegram', 'dateOfBirth', 'address', 'discount', 'group', 'source', 'note', 'tier', 'tierLocked']
+const BULK_LIMIT = 500
+
+// Bulk edit (Function › Customer › Bulk edit): body { customers: [{ _id,
+// updatedAt, changes }] } with only the fields that changed. Each row is
+// checked on its own, so good rows save even when others fail; the answer
+// lists what was saved and why the rest wasn't.
+exports.bulkUpdate = async (req, res) => {
+    const items = Array.isArray(req.body?.customers) ? req.body.customers : null
+    if (!items?.length) return response.failure(422, { msg: 'Nothing to save' }, res)
+    if (items.length > BULK_LIMIT) return response.failure(422, { msg: `Save at most ${BULK_LIMIT} customers at a time` }, res)
+
+    try {
+        const ids = items.map((item) => item?._id).filter((id) => mongoose.Types.ObjectId.isValid(id))
+        const [docs, tiers] = await Promise.all([
+            Customer.find({ _id: { $in: ids }, isDeleted: false }).lean(),
+            CustomerTier.find({ isDeleted: false }).select('_id').lean(),
+        ])
+        const byId = new Map(docs.map((doc) => [String(doc._id), doc]))
+        const tierIds = new Set(tiers.map((tier) => String(tier._id)))
+
+        const failed = []
+        const fail = (_id, msg) => failed.push({ _id, msg })
+        const ready = []
+        const seen = new Set()
+
+        for (const item of items) {
+            const id = String(item?._id || '')
+            const current = byId.get(id)
+            if (!current) { fail(id, 'Customer not found (it may have been deleted)'); continue }
+            if (seen.has(id)) { fail(id, 'Listed twice'); continue }
+            seen.add(id)
+            // Someone saved this customer after the dialog loaded it
+            if (item.updatedAt && current.updatedAt && new Date(item.updatedAt).getTime() !== new Date(current.updatedAt).getTime()) {
+                fail(id, 'Changed by someone else meanwhile: undo this row and edit it again')
+                continue
+            }
+
+            const changes = {}
+            BULK_FIELDS.forEach((key) => {
+                if (item.changes && Object.prototype.hasOwnProperty.call(item.changes, key)) {
+                    const value = item.changes[key]
+                    changes[key] = typeof value === 'string' ? value.trim() : value
+                }
+            })
+            if (!Object.keys(changes).length) continue
+
+            // Only what changed is checked (old data may not meet today's
+            // rules), plus the phone, which every customer needs
+            const { error } = createCustomerValidation.validate(
+                { ...changes, displayName: changes.displayName ?? current.displayName, ...(changes.tier !== undefined && { tier: changes.tier ? String(changes.tier) : changes.tier }) },
+                { abortEarly: true },
+            )
+            if (error) { fail(id, error.details?.[0]?.message?.replace(/"/g, '') || 'Invalid value'); continue }
+
+            const tierLocked = changes.tierLocked ?? current.tierLocked
+            const tier = changes.tier ?? current.tier
+            if (changes.tierLocked === true && !tierIds.has(String(tier))) { fail(id, 'Choose a tier to lock'); continue }
+
+            ready.push({ id, current, changes, tierChange: changes.tierLocked !== undefined || changes.tier !== undefined, tierLocked, tier })
+        }
+
+        // Phones are unique: not twice in this batch, and not taken by another
+        // customer (deleted ones too, as the unique index covers them)
+        const phoneOwners = new Map()
+        ready.forEach((row) => {
+            if (row.changes.displayName === undefined || row.changes.displayName === row.current.displayName) return
+            phoneOwners.set(row.changes.displayName, [...(phoneOwners.get(row.changes.displayName) || []), row.id])
+        })
+        const taken = phoneOwners.size
+            ? await Customer.find({ displayName: { $in: [...phoneOwners.keys()] } }).select('_id displayName isDeleted').lean()
+            : []
+        const takenBy = new Map(taken.map((doc) => [doc.displayName, doc]))
+        const blocked = new Set()
+        phoneOwners.forEach((owners, phone) => {
+            const holder = takenBy.get(phone)
+            owners.forEach((id) => {
+                if (owners.length > 1) { blocked.add(id); fail(id, `Phone ${phone} is given to more than one customer here`) }
+                else if (holder && String(holder._id) !== id) { blocked.add(id); fail(id, `Phone ${phone} already belongs to ${holder.isDeleted ? 'a deleted customer' : 'another customer'}`) }
+            })
+        })
+        const toSave = ready.filter((row) => !blocked.has(row.id))
+
+        // Profile fields in one write; tags follow the merged customer
+        const writeErrors = new Map()
+        const operations = toSave.map((row) => {
+            const { tier, tierLocked, ...fields } = row.changes
+            if (fields.discount === null || fields.discount === '') fields.discount = 0
+            fields.tags = Customer.customerTags({ ...row.current, ...fields })
+            return { updateOne: { filter: { _id: row.current._id }, update: { $set: fields } } }
+        })
+        if (operations.length) {
+            try {
+                await Customer.bulkWrite(operations, { ordered: false })
+            } catch (err) {
+                if (!err.writeErrors) throw err
+                err.writeErrors.forEach((writeError) => {
+                    const row = toSave[writeError.index]
+                    if (row) writeErrors.set(row.id, writeError.code === 11000 ? 'Phone already belongs to another customer' : (writeError.errmsg || 'Could not save'))
+                })
+            }
+        }
+
+        const saved = []
+        for (const row of toSave) {
+            if (writeErrors.has(row.id)) { fail(row.id, writeErrors.get(row.id)); continue }
+            if (row.tierChange) {
+                try {
+                    await applyTierChoice({ customerId: row.current._id, tierLocked: !!row.tierLocked, tier: row.tier, previous: row.current, userId: req.user?.id })
+                } catch (tierErr) {
+                    // The profile fields are already saved; only the tier is left
+                    saved.push(row.id)
+                    fail(row.id, `Saved, but not the tier: ${tierErr.message}`)
+                    continue
+                }
+            }
+            saved.push(row.id)
+        }
+
+        const notSaved = failed.filter((item) => !saved.includes(item._id)).length
+        const msg = notSaved
+            ? `${saved.length} saved, ${notSaved} not saved`
+            : `${saved.length} ${saved.length === 1 ? 'customer' : 'customers'} saved`
+        return response.success(200, { msg, data: { saved, failed } }, res)
+    } catch (err) {
+        return response.failure(422, { msg: failureMsg.trouble }, res, err)
+    }
 }
 
 // Groups and sources already used, for the customer list filters and form

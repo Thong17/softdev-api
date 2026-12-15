@@ -1,6 +1,6 @@
 const router = require('express').Router()
 const { memoryStorage } = require('../../configs/multer')
-const { index, create, update, detail, disable, _import, batch, rm, options } = require('../../controllers/customerController')
+const { index, create, update, bulkUpdate, detail, disable, _import, batch, rm, options } = require('../../controllers/customerController')
 const security = require('../../middleware/security')
 const customerTier = require('../../controllers/customerTierController')
 const priceHistory = require('../../controllers/priceHistoryController')
@@ -52,6 +52,11 @@ router.post('/create', security.role(privilege.customer.create), security.audit(
 
 router.put('/update/:id', security.role(privilege.customer.update), security.audit(), (req, res) => {
     update(req, res)
+})
+
+// Many customers at once (Bulk edit dialog); rows are checked one by one
+router.put('/bulk-update', security.role(privilege.customer.update), security.audit(), (req, res) => {
+    bulkUpdate(req, res)
 })
 
 router.delete('/disable/:id', security.role(privilege.customer.delete), security.audit(), (req, res) => {
